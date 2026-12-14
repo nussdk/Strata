@@ -2496,7 +2496,7 @@ class StrataEngine:
                         # leaves nothing the next one can use (the engine starts slot 0 over after it).  Written at the leg's DONE (below, and in `finally`)
                         self._slot_hold(self.slot_held, self.slot_last, 0, [])
                         self.slot_used[0] = time.time()
-                        q4s_leg = None if (pic_solo or embeddings) else (list(prompt), len(out), self.gen)
+                        q4s_leg = None if (pictures or embeddings) else (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
