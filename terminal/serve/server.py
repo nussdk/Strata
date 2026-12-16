@@ -148,6 +148,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     batch_slots_on,
     carry_leg,
     closest_declared,
+    conversation_key_problem,
     dead_markup_tail,
     markup_names,
     prefill_leg_stats,
@@ -680,6 +681,9 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    # #7749: a client conversation tag released (POST /v1/conversation/release), or a replaced entry of the same
+    # tag dropped at the next park: both name the cache's new parked count and bytes.
+    RELEASED = re.compile(r"conversation cache: released\b.*?parked=(\d+) bytes=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -807,6 +811,10 @@ class ConvCacheLog:
             m = self.DROPPED.search(line)
             if m:
                 self.state["parked"] = int(m.group(1))
+                continue
+            m = self.RELEASED.search(line)
+            if m:
+                self.state["parked"], self.state["bytes"] = int(m.group(1)), int(m.group(2))
                 continue
             m = self.SKIP.search(line)
             if m:
@@ -1503,6 +1511,39 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    def conversation_release(self, key: str, timeout: float = 120.0) -> dict:
+        """#7749: `RELEASE <key>` between requests (POST /v1/conversation/release): free the parked conversation the
+        client tagged, RAM tier and SSD spill file alike.  -> {"released": bool, "bytes": int}; an unknown or
+        already-released key is {"released": False, "bytes": 0}, never an error.  ValueError when the engine refused
+        (an engine without RELEASE answers "ERR expected: GEN ..."), EngineDied when it ended or answered out of step."""
+        with self._exclusive_control():
+            try:
+                self.proc.stdin.write(f"RELEASE {key}\n")
+                self.proc.stdin.flush()
+            except OSError:
+                raise self._engine_died() from None
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the RELEASE command") from None
+                if line is None:
+                    raise self._engine_died()
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the RELEASE command")
+                if line.startswith("REL "):
+                    f = line.split()
+                    if len(f) == 3 and f[1] in ("0", "1") and f[2].isdigit():
+                        return {"released": f[1] == "1", "bytes": int(f[2])}
+                    self.ended = True
+                    raise EngineDied(f"the engine answered RELEASE with {line!r}; the next request starts it again")
+                if line.startswith("INFO"):
+                    continue
+                self.ended = True
+                raise EngineDied(f"the engine answered RELEASE with {line!r}; the next request starts it again")
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -1674,6 +1715,12 @@ class StrataEngine:
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
+        # #7749: the client's conversation tag (X-Strata-Conversation-Key / "strata_conversation_key"): the engine
+        # indexes the entry it parks for this request under the tag, so POST /v1/conversation/release can free it.
+        # The all-cards split engine refuses unknown GEN keys, so it never gets one.
+        ckey = sampling.get("strata_conversation_key")
+        if not split and isinstance(ckey, str) and conversation_key_problem(ckey) is None:
+            keys += f" ckey={ckey}"
         # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
@@ -5001,6 +5048,28 @@ class Service:
                          "timings": {"save_ms": r["ms"]}}
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
+
+    def conversation_release(self, key) -> tuple[int, dict]:
+        """#7749: POST /v1/conversation/release {"key": ...} / DELETE /v1/conversation/<key>: free the parked
+        conversation the client tagged (X-Strata-Conversation-Key / "strata_conversation_key" on /v1/chat/completions),
+        RAM tier and SSD spill file alike.  -> (HTTP status, body).  Idempotent: an unknown or already-released key
+        is 200 {"released": False, "bytes": 0}, never an error."""
+        def error(code, message):
+            return code, {"error": {"code": code, "message": message,
+                                    "type": "invalid_request_error" if code < 500 else "server_error"}}
+        problem = conversation_key_problem(key)
+        if problem:
+            return error(400, f"key {problem}")
+        if not hasattr(self.engine, "conversation_release"):
+            return error(501, "this engine does not support conversation release")
+        try:
+            with self.fifo:
+                if not self.loaded():
+                    return error(503, "the model is not loaded")
+                r = self.engine.conversation_release(key)
+        except ValueError as e:
+            return error(501, f"the engine does not support conversation release ({e})")
+        return 200, {"released": r["released"], "bytes": r["bytes"]}
 
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
@@ -8398,6 +8467,22 @@ def make_handler(svc: Service):
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
+        def do_DELETE(self):
+            # #7749: DELETE /v1/conversation/<key> frees the parked conversation the client tagged; this server
+            # keeps no other state a DELETE could remove.
+            if not self._authorized():
+                return
+            path = unquote(self.path.split("?")[0]).rstrip("/")
+            if path.startswith("/v1/conversation/"):
+                try:
+                    code, body = svc.conversation_release(path[len("/v1/conversation/"):])
+                except EngineDied as e:                  # the engine was ended
+                    code, body = 500, {"error": {"code": 500, "message": str(e) + "; the next request starts "
+                                                 "the engine again", "type": "server_error"}}
+                self._json(code, body)
+                return
+            self._json(404, {"error": {"message": "not found"}})
+
         def _post(self):
             if not self._authorized():
                 return
@@ -8466,6 +8551,14 @@ def make_handler(svc: Service):
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
+                    return
+                if path == "/v1/conversation/release":       # #7749: free the parked conversation a client tagged
+                    try:
+                        code, body = svc.conversation_release(req.get("key"))
+                    except EngineDied as e:                  # the engine was ended
+                        code, body = 500, {"error": {"code": 500, "message": str(e) + "; the next request starts "
+                                                     "the engine again", "type": "server_error"}}
+                    self._json(code, body)
                     return
                 if path in ("/v1/load", "/v1/unload"):
                     if not self._own_page("the model can be loaded or unloaded"):
@@ -8907,6 +9000,18 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            # #7749: the client's conversation tag: the body field "strata_conversation_key" or the
+            # X-Strata-Conversation-Key header.  The engine indexes the entry it parks for this request under the
+            # tag, so POST /v1/conversation/release / DELETE /v1/conversation/<key> can free it.
+            ckey = req.get("strata_conversation_key")
+            if ckey is None:
+                ckey = self.headers.get("X-Strata-Conversation-Key")
+                if ckey is not None:
+                    req["strata_conversation_key"] = ckey
+            if ckey is not None:
+                problem = conversation_key_problem(ckey)
+                if problem:
+                    raise ValueError(f"strata_conversation_key {problem}")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
