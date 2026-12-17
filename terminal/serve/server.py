@@ -9358,6 +9358,18 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            # #7749: the client's conversation tag, as on /v1/chat/completions: the body field
+            # "strata_conversation_key" or the X-Strata-Conversation-Key header. The request is also the
+            # sampling dict, so the tag rides into the engine's ckey= and the parked entry is indexed for release.
+            ckey = req.get("strata_conversation_key")
+            if ckey is None:
+                ckey = self.headers.get("X-Strata-Conversation-Key")
+                if ckey is not None:
+                    req["strata_conversation_key"] = ckey
+            if ckey is not None:
+                problem = conversation_key_problem(ckey)
+                if problem:
+                    raise ValueError(f"strata_conversation_key {problem}")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
