@@ -104,6 +104,28 @@ int main() {
             check(s.best(std::vector<int32_t>{20, 21, 0}, {}, true).tokens == 2 && s.best(std::vector<int32_t>{30, 31, 0}, {}, true).tokens == 2,
                   "supersede: entries that are no prefix stay");
             check(s.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 0}, {}, true).tokens == 6, "supersede: the grown one serves the resume");
+            // RAM-admission refusal keeps the persistent SSD entry intact so a later turn can restore it;
+            // an incompatible/corrupt file is still dropped
+            const auto grown = s.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 0}, {}, true);
+            const fs::path grown_f = s.find(grown.serial)->file;
+            SessionReadLimits tight;
+            tight.admit = [](uint64_t, std::string& w) { w = "low RAM"; return false; };
+            bool admit_refused = false;
+            SavedConversation refused_out;
+            check(!s.take_serial(grown.serial, A, tight, refused_out, e, &admit_refused) && admit_refused,
+                  "persist: RAM-admission refusal reports admit_refused");
+            check(s.find(grown.serial) && fs::exists(grown_f),
+                  "persist: RAM-admission refusal keeps the SSD entry and file intact");
+            admit_refused = true;
+            check(s.take_serial(grown.serial, A, {}, refused_out, e, &admit_refused) && !admit_refused &&
+                  refused_out.live.ids == std::vector<int32_t>({1, 2, 3, 4, 5, 6}),
+                  "persist: a later turn restores the kept SSD entry");
+            // wrong identity drops the persistent entry as before
+            const auto other = s.best(std::vector<int32_t>{20, 21, 0}, {}, true);
+            const fs::path other_f = s.find(other.serial)->file;
+            check(!s.take_serial(other.serial, A2, {}, refused_out, e, &admit_refused) && !admit_refused &&
+                  !s.find(other.serial) && !fs::exists(other_f),
+                  "persist: incompatible identity still drops the entry and file");
         }
         {   // a snapshot parked in RAM that extends a spilled one deletes it (file, index file, entry) at once; a restart finds the newest
             ConversationSpill s;

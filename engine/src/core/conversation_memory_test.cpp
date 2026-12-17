@@ -162,6 +162,8 @@ int main() {
     // Test the real provider without assuming any particular amount of free RAM.
     const auto available = available_host_bytes();
     check(!available || conversation_memory_admit(available, 0, 0), "provider returns bytes or unknown");
+    const auto commit_mem = sample_host_commit_memory();
+    check(!commit_mem || conversation_memory_admit(commit_mem->available, 0, 0), "commit provider returns bytes or unknown");
 #if defined(_WIN32)
     // Unknown must fail closed in production, but must not let a broken Windows provider pass this test.
     // Compare with total physical memory, not a second available reading: other processes can allocate
@@ -171,6 +173,7 @@ int main() {
     check(GlobalMemoryStatusEx(&physical) != 0, "Windows physical-memory API is available");
     check(available.has_value() && *available <= physical.ullTotalPhys,
           "Windows provider returns a known, physically bounded sample");
+    check(commit_mem.has_value(), "Windows commit provider returns a known sample");
 #endif
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

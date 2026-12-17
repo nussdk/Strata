@@ -17052,7 +17052,7 @@ int main(int argc, char** argv) {
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
                 auto admit = [&] {
-                    mem = strata::core::sample_host_memory();
+                    mem = strata::core::sample_host_commit_memory();
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
@@ -17152,12 +17152,12 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
-                auto mem_after = strata::core::sample_host_memory();
+                auto mem_after = strata::core::sample_host_commit_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor) && pools_budget.idle_bytes() > 0) {
                     pools_budget.shrink((size_t) -1);
-                    mem_after = strata::core::sample_host_memory();
+                    mem_after = strata::core::sample_host_commit_memory();
                 }
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
@@ -23857,9 +23857,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            auto parked = conversations.best(ids, req_imgs, want_cvec);
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -24106,27 +24106,78 @@ int main(int argc, char** argv) {
                     const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
                     std::string why;
+                    bool admit_refused = false;
+                    size_t evicted_for_ssd = 0;
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        limits.admit = [floor, &o, &conversations, &pools_budget, &spill_writer, &spill_reclaim,
+                                        &admit_refused, &evicted_for_ssd](uint64_t need, std::string& w) {
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            auto admit = [&] {
+                                mem = strata::core::sample_host_commit_memory();
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            bool fits = admit();
+                            if (!fits && pools_budget.idle_bytes() > 0) {
+                                pools_budget.shrink((size_t) -1);
+                                fits = admit();
+                            }
+                            fits = fits || (strata::core::release_free_heap() && admit());
+                            if (!fits) {
+                                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                                    admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes();
+                                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                                        if (spill_writer) {
+                                            spill_writer->wait_idle();
+                                            spill_reclaim();
+                                        }
+                                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        (void) strata::core::release_free_heap();
+                                        return b;
+                                    },
+                                    conversations.slots(),
+                                    need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
+                                    (uint64_t) conversations.evictable_bytes());
+                                fits = r.fits;
+                                evicted_for_ssd = r.evicted;
+                            }
+                            if (fits) {
+                                if (evicted_for_ssd)
+                                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit SSD restore (%llu MiB plus %lld MiB floor)\n",
+                                                 evicted_for_ssd, evicted_for_ssd == 1 ? "" : "s", (unsigned long long) (need >> 20),
+                                                 (long long) o.conversation_cache_min_free_mib);
+                                return true;
+                            }
+                            admit_refused = true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
+                        bool take_mem_refused = false;
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &take_mem_refused))
                             from_ssd = true;
-                        else
-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        else {
+                            admit_refused = admit_refused || take_mem_refused;
+                            if (!admit_refused)
+                                spill.drop_serial(sp.serial);   // (limits that cannot be formed or corrupt/incompatible file: drop)
+                        }
                     } catch (const std::bad_alloc&) {
+                        admit_refused = true;
                         why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
+                    }
+                    if (!from_ssd && evicted_for_ssd > 0) {
+#ifdef STRATA_WITH_LOOP
+                        parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+#else
+                        parked = conversations.best(ids, req_imgs, want_cvec);
+#endif
+                        taken = parked;
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -24366,7 +24417,7 @@ int main(int argc, char** argv) {
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         auto admit = [&](uint64_t additional) {
-                            const auto mem = strata::core::sample_host_memory();
+                            const auto mem = strata::core::sample_host_commit_memory();
                             return strata::core::conversation_memory_admit(
                                 mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                         };

@@ -402,10 +402,12 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry (or keeps a
+    /// persistent entry when `limits.admit` / OOM refuses it, setting `*admit_refused = true`).  False: `out` is unchanged.
+    /// The file is read outside the lock: a non-persistent entry leaves the list first.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, bool* admit_refused = nullptr) {
+        if (admit_refused) *admit_refused = false;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -424,12 +426,15 @@ public:
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus st;
+        const bool ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+        const bool mem_refused = !ok && st.error == SessionError::memory;
+        if (admit_refused) *admit_refused = mem_refused;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && !mem_refused) {
+            drop_serial(serial);   // (a corrupt/incompatible file is not tried again; RAM refusal keeps the entry)
         }
         if (ok) out = std::move(image);
         return ok;

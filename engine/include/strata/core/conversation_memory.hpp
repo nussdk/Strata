@@ -123,6 +123,12 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
 /// The real files (Windows: GlobalMemoryStatusEx) and the cap set by set_memory_limit_bytes().
 std::optional<HostMemoryReading> sample_host_memory();
 
+/// Conversation-cache admission sample: on Windows, measures available commit (ullAvailPageFile + commit_growth)
+/// instead of min(ullAvailPhys, commit) so tight physical RAM with ample pagefile commit headroom does not block
+/// parking or SSD restore (--conversation-cache-mib still caps resident RAM).  Elsewhere, identical to
+/// sample_host_memory().
+std::optional<HostMemoryReading> sample_host_commit_memory();
+
 std::optional<uint64_t> available_host_bytes();
 
 /// #3493: the conversation cache budget (MiB) --serve uses when --conversation-cache-mib was not given, from the RAM that is available
