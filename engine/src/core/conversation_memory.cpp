@@ -492,6 +492,19 @@ std::optional<HostMemoryReading> sample_host_memory() {
 #endif
 }
 
+std::optional<HostMemoryReading> sample_host_commit_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    if (!GlobalMemoryStatusEx(&status)) return {};
+    const uint64_t commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
+                                                               strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
+    return combine(commit, status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
+#else
+    return sample_host_memory();
+#endif
+}
+
 std::optional<uint64_t> available_host_bytes() {
     const auto reading = sample_host_memory();
     if (!reading) return {};

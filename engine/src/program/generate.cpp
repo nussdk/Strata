@@ -19258,7 +19258,7 @@ int main(int argc, char** argv) {
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
                 auto admit = [&] {
-                    mem = strata::core::sample_host_memory();
+                    mem = strata::core::sample_host_commit_memory();
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
@@ -19322,7 +19322,7 @@ int main(int argc, char** argv) {
                 // only for the write, so it needs only a small floor (512 MiB), not the parking floor
                 if (!fits && !disk_only && spill_direct) {
                     const int64_t disk_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
-                    mem = strata::core::sample_host_memory();
+                    mem = strata::core::sample_host_commit_memory();
                     if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
                                                                 additional, (uint64_t) disk_floor_mib << 20)) {
                         disk_only = fits = true;
@@ -19387,12 +19387,12 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
-                auto mem_after = strata::core::sample_host_memory();
+                auto mem_after = strata::core::sample_host_commit_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
                 if (!disk_only && !strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor) && pools_budget.idle_bytes() > 0) {
                     pools_budget.shrink((size_t) -1);
-                    mem_after = strata::core::sample_host_memory();
+                    mem_after = strata::core::sample_host_commit_memory();
                 }
                 if (!disk_only && !strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
@@ -28309,7 +28309,7 @@ int main(int argc, char** argv) {
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
                         limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
+                            const auto mem = strata::core::sample_host_commit_memory();
                             if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
                                                                         need, floor)) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
@@ -28323,7 +28323,7 @@ int main(int argc, char** argv) {
                             const uint64_t need = strata::core::session_read_peak_bytes(sp_bytes);
                             std::optional<strata::core::HostMemoryReading> mem;
                             auto admit = [&] {
-                                mem = strata::core::sample_host_memory();
+                                mem = strata::core::sample_host_commit_memory();
                                 return strata::core::conversation_memory_admit(
                                     mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
                             };
@@ -28646,7 +28646,7 @@ int main(int argc, char** argv) {
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         auto admit = [&](uint64_t additional) {
-                            const auto mem = strata::core::sample_host_memory();
+                            const auto mem = strata::core::sample_host_commit_memory();
                             return strata::core::conversation_memory_admit(
                                 mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                         };
