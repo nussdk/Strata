@@ -22,6 +22,7 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "ncx_conv_spill.hpp"
 #include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
@@ -36,6 +37,7 @@
 #include <iostream>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <random>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +50,8 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 // sp-mega 12-19: the early shared expert / parallel down projection default ON for NVIDIA; OFF for HIP (only a syntax compile ran there, and HIP had an early-path regression before)
 #if defined(STRATA_USE_HIP)
 #define NCX_MEGA_DEFAULT false
@@ -5737,6 +5741,10 @@ int main(int argc, char** argv) {
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
+    std::string conv_spill_dir_arg;
+    int64_t conv_spill_mib_arg = -1;     // -1 = auto min(32 GiB, 25% of free disk above 2 GiB floor), 0 = off, >0 = cap in MiB
+    bool conv_spill_persist_arg = false;
+    int64_t conv_spill_idle_s_arg = 20;  // 0 = disable idle persistence
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -5808,6 +5816,10 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-spill-dir") conv_spill_dir_arg = nx();
+        else if (a == "--conversation-spill-mib") conv_spill_mib_arg = std::strtoll(nx().c_str(), nullptr, 10);
+        else if (a == "--conversation-spill-persist") conv_spill_persist_arg = true;
+        else if (a == "--conversation-spill-idle-s") conv_spill_idle_s_arg = std::strtoll(nx().c_str(), nullptr, 10);
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -6022,7 +6034,8 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg,
+                             conv_spill_dir_arg, conv_spill_mib_arg, conv_spill_persist_arg, conv_spill_idle_s_arg);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
