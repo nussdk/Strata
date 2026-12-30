@@ -18,6 +18,7 @@ public:
     void* add(size_t) { return nullptr; }
     bool ensure(size_t) { return true; }
     void shrink(size_t) {}
+    size_t shrink_to(size_t) { return 0; }
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
     size_t bytes_for(size_t) const { return 0; }
@@ -107,9 +108,11 @@ public:
         return true;
     }
 
-    // give back every chunk that lies wholly beyond the first `tokens` rows
-    void shrink(size_t tokens) {
+    // give back every chunk that lies wholly beyond the first `tokens` rows; returns freed bytes
+    size_t shrink_to(size_t tokens) {
+        if (gran_ == 0 || regions_.empty()) return 0;
         const auto& a = strata::nemochonk::NcVmmApi::get();
+        size_t freed = 0;
         for (auto& r : regions_) {
             const size_t keep = round_up(tokens * r.bytes_per_token);
             while (!r.chunks.empty() && r.chunks.back().off >= keep) {
@@ -118,9 +121,12 @@ public:
                 a.unmap(r.va + c.off, c.size);
                 a.release(c.h);
                 r.mapped = c.off;
+                freed += c.size;
             }
         }
+        return freed;
     }
+    void shrink(size_t tokens) { (void)shrink_to(tokens); }
 
     size_t mapped_bytes() const {
         size_t t = 0;

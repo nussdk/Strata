@@ -14,6 +14,7 @@
 #include "glimmer_ampere_sm86.cuh"
 #include "glimmer_attn70.cuh"
 #include "glimmer_bitplane_head.cuh"
+#include "glimmer_screened_head.cuh"
 #include "glimmer_cond_loop.cuh"
 #include "glimmer_cpu_ffn.hpp"
 #include "glimmer_cpu_selector.hpp"
@@ -1320,8 +1321,10 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 
 // Pre-scan GGUF tensor byte counts so plan_glimmer_placement() gets exact per-layer sizes before GPU upload.
 void prescan_gguf_for_planner(const std::string& target_gguf, const std::string& draft_gguf,
-                              GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
+                              GlimmerPlacementRequest& req, bool& out_selector_bf16_ok,
+                              int screened_head_k = 0, bool* out_screened_ok = nullptr) {
     out_selector_bf16_ok = false;
+    if (out_screened_ok) *out_screened_ok = false;
     auto gm = GgufReader::open(target_gguf);
     const int n_layers = gm.get_i32("muse-glimmer.block_count", kGlimmerLayers);
     const int lim = std::min(n_layers, kGlimmerLayers);
@@ -1353,7 +1356,22 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
     const std::string out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
     const auto* out_ti = gm.find_tensor(out_name);
     req.output_weight_qtype = out_ti ? out_ti->qtype : -1;
-    req.head_and_norms_bytes = tbytes(gm, out_name) + 6656ull * sizeof(float);
+    if (screened_head_k > 0 && out_ti && schead::supports_qtype(out_ti->qtype) && out_ti->dims.size() >= 2) {
+        const int n_embd = static_cast<int>(out_ti->dims[0]);
+        const int vocab = static_cast<int>(out_ti->dims[1]);
+        req.head_and_norms_bytes =
+            static_cast<uint64_t>(schead::ScreenedHead::estimate_vram_bytes(n_embd, vocab, screened_head_k, false)) +
+            static_cast<uint64_t>(n_embd) * sizeof(float);
+        req.screened_head_enabled = true;
+        const uint64_t sc_host = static_cast<uint64_t>(schead::ScreenedHead::estimate_host_bytes(n_embd, vocab));
+        req.host_ram_available_bytes =
+            (req.host_ram_available_bytes > sc_host) ? (req.host_ram_available_bytes - sc_host) : 0ull;
+        req.host_pin_ceiling_bytes =
+            (req.host_pin_ceiling_bytes > sc_host) ? (req.host_pin_ceiling_bytes - sc_host) : 0ull;
+        if (out_screened_ok) *out_screened_ok = true;
+    } else {
+        req.head_and_norms_bytes = tbytes(gm, out_name) + 6656ull * sizeof(float);
+    }
     req.total_active_bytes = total_active + req.head_and_norms_bytes;
 
     if (!draft_gguf.empty()) {
@@ -1504,6 +1522,11 @@ struct GlimmerEngine::Impl {
     // Universal exact 2-stage bit-plane LM head (on tail device model.num_gpus - 1)
     bphead::BitplaneHead bp_head;
     bool use_bitplane_head = false;
+    // Opt-in 1-bit GPU-screened LM head (pinned FP16 host rows + K shortlist union rescore)
+    schead::ScreenedHead screened_head;
+    int screened_head_k = 0;
+    bool use_screened_head = false;
+    mutable bool warned_screened_raw = false;
 
     // Zero-copy host-mapped token_embd table for GPU batched embedding gather
     void* d_emb_table = nullptr;
@@ -1923,8 +1946,21 @@ struct GlimmerEngine::Impl {
             use_kvq_tc_split = true;
         }
 
+        screened_head_k = (opts.screened_head_k > 0)
+                              ? std::clamp(opts.screened_head_k,
+                                           kMinScreenedHeadK,
+                                           kMaxScreenedHeadK)
+                              : flags.screened_head_k;
         bool selector_bf16_ok = false;
-        prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
+        bool screened_ok = false;
+        prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok,
+                                 screened_head_k, &screened_ok);
+        if (screened_head_k > 0 && !screened_ok) {
+            std::fprintf(stderr,
+                         "[glimmer] WARNING: screened_head disabled (unsupported output_weight qtype=%d)\n",
+                         preq.output_weight_qtype);
+            screened_head_k = 0;
+        }
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
@@ -2049,6 +2085,7 @@ struct GlimmerEngine::Impl {
 
         load_opts.pack_q4k_sm70 = volta_pack_q4k;
         load_opts.tiles70_sm70 = volta_tiles70;
+        load_opts.skip_output_weight_gpu = (screened_head_k > 0);
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
 
@@ -2829,10 +2866,34 @@ struct GlimmerEngine::Impl {
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
         repack_model_nvfp4_weights_blackwell();
 
-        // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
+        // 10b. Opt-in 1-bit GPU-screened LM head (saves VRAM) OR exact 2-stage bit-plane LM head.
         {
             const int lm_dev = model.num_gpus - 1;
-            if (plan.enable_bitplane_head &&
+            if (screened_head_k > 0) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(lm_dev));
+                auto gm = GgufReader::open(opts.target_gguf);
+                const std::string out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+                uint64_t kv_pinned_used = 0ull;
+                for (int d = 0; d < model.num_gpus; ++d) kv_pinned_used += ws[d].host_kv_bytes;
+                size_t sc_pin_rem = (host_ram.safe_pin_ceiling_bytes > kv_pinned_used)
+                                        ? static_cast<size_t>(host_ram.safe_pin_ceiling_bytes - kv_pinned_used)
+                                        : 0u;
+                std::string serr;
+                if (!screened_head.build_from_gguf(
+                        gm, out_name, cfg.n_embd, cfg.vocab_size, screened_head_k,
+                        model.output_weight.nvfp4_scale, sc_pin_rem,
+                        /*alloc_internal_scores=*/false, ws[lm_dev].stream, &serr)) {
+                    throw std::runtime_error("ScreenedHead build failed: " + serr);
+                }
+                use_screened_head = true;
+                ws[lm_dev].alloc_bytes += screened_head.vram_bytes();
+                std::fprintf(stderr,
+                             "[glimmer] screened_head=1 (K=%d, vram=%.1f MiB, host=%.1f MiB, pinned=%d)\n",
+                             screened_head.k(),
+                             static_cast<double>(screened_head.vram_bytes()) / (1024.0 * 1024.0),
+                             static_cast<double>(screened_head.host_bytes()) / (1024.0 * 1024.0),
+                             screened_head.host_is_pinned() ? 1 : 0);
+            } else if (plan.enable_bitplane_head &&
                 model.output_weight.d_ptr != nullptr &&
                 !model.output_weight.packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
@@ -2872,12 +2933,14 @@ struct GlimmerEngine::Impl {
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
         rt_info.host_ffn_bytes = host_ffn_bytes;
+        rt_info.screened_head_k = use_screened_head ? screened_head.k() : 0;
+        rt_info.screened_head_host_bytes = use_screened_head ? screened_head.host_bytes() : 0u;
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
-                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld\n",
+                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d sc_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
                      static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
@@ -2887,6 +2950,7 @@ struct GlimmerEngine::Impl {
                      rt_info.draft_ring_cap, rt_info.suffix_enabled ? 1 : 0,
                      rt_info.fp8_prefill_active ? 1 : 0, use_nvfp4_prefill ? 1 : 0,
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
+                     rt_info.screened_head_k,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
@@ -3023,6 +3087,7 @@ struct GlimmerEngine::Impl {
             }
         }
         bp_head.reset();
+        screened_head.reset();
         ev_op0.reset();
         ev_op1.reset();
         ev_tap[0].reset();
@@ -3124,17 +3189,19 @@ struct GlimmerEngine::Impl {
             repack_one(lw.wffn_up);
             repack_one(lw.wffn_down);
         }
-        repack_one(model.output_weight);
-        if (model.output_weight_draft.d_ptr == old_out_ptr && !model.output_weight_draft.owns_mem &&
-            model.output_weight.nvfp4_prepacked) {
-            model.output_weight_draft.d_ptr = model.output_weight.d_ptr;
-            model.output_weight_draft.d_nvfp4_fp4 = model.output_weight.d_nvfp4_fp4;
-            model.output_weight_draft.d_nvfp4_sf = model.output_weight.d_nvfp4_sf;
-            model.output_weight_draft.nvfp4_kb16_pad = model.output_weight.nvfp4_kb16_pad;
-            model.output_weight_draft.nvfp4_prepacked = true;
-            model.output_weight_draft.bytes = model.output_weight.bytes;
-        } else {
-            repack_one(model.output_weight_draft);
+        if (!use_screened_head) {
+            repack_one(model.output_weight);
+            if (model.output_weight_draft.d_ptr == old_out_ptr && !model.output_weight_draft.owns_mem &&
+                model.output_weight.nvfp4_prepacked) {
+                model.output_weight_draft.d_ptr = model.output_weight.d_ptr;
+                model.output_weight_draft.d_nvfp4_fp4 = model.output_weight.d_nvfp4_fp4;
+                model.output_weight_draft.d_nvfp4_sf = model.output_weight.d_nvfp4_sf;
+                model.output_weight_draft.nvfp4_kb16_pad = model.output_weight.nvfp4_kb16_pad;
+                model.output_weight_draft.nvfp4_prepacked = true;
+                model.output_weight_draft.bytes = model.output_weight.bytes;
+            } else {
+                repack_one(model.output_weight_draft);
+            }
         }
         if (model.df_cfg.enabled) {
             repack_one(model.df_fc);
@@ -3227,8 +3294,8 @@ struct GlimmerEngine::Impl {
             repack_one(lw.wffn_up);
             repack_one(lw.wffn_down);
         }
-        // Keep output_weight raw if BitplaneHead Stage 2 reads raw GGUF blocks from it.
-        if (!use_bitplane_head) {
+        // Keep output_weight raw if BitplaneHead Stage 2 reads raw GGUF blocks or ScreenedHead dropped GPU copy.
+        if (!use_bitplane_head && !use_screened_head) {
             repack_one(model.output_weight);
             if (model.output_weight_draft.d_ptr == old_out_ptr && !model.output_weight_draft.owns_mem &&
                 model.output_weight.sm86_tiled_kind != tiled86::kNone) {
@@ -5598,6 +5665,42 @@ struct GlimmerEngine::Impl {
         const int logit_rows = all_rows ? T : 1;
         const float* logit_x = w.x_norm + (all_rows ? 0 : static_cast<size_t>(T - 1) * static_cast<size_t>(H));
 
+        // 1-bit GPU-screened LM head (approximate K-shortlist + pinned FP16 host union rescore).
+        if (use_screened_head) {
+            const bool time_lm = prof_ops_active && ev_op0 && w.dev == 0 && logit_rows == prof_op_t_filter;
+            if (time_lm) cudaEventRecord(ev_op0.get(), w.stream);
+            bool ok = false;
+            if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
+                int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
+                ok = screened_head.greedy_argmax(
+                    logit_x, logit_rows, cfg.logit_scale, cfg.logit_softcap,
+                    out_ids, w.logits, w.stream);
+            } else {
+                if (!warned_screened_raw) {
+                    warned_screened_raw = true;
+                    std::fprintf(stderr,
+                                 "[glimmer] WARNING: screened_head active for raw logits (top-%d shortlist; excluded=-65504.0)\n",
+                                 screened_head.k());
+                }
+                ok = screened_head.masked_logits(
+                    logit_x, logit_rows, cfg.logit_scale, cfg.logit_softcap,
+                    w.logits, w.stream);
+            }
+            if (!ok) {
+                throw std::runtime_error("ScreenedHead target dispatch failed");
+            }
+            if (time_lm) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                op_stats[5].ms += ms;
+                op_stats[5].calls += 1;
+                op_stats[5].bytes += static_cast<double>(screened_head.vram_bytes());
+            }
+            return;
+        }
+
         // Universal exact 2-stage bit-plane greedy argmax (100.000% identical to softcapped argmax since
         // tanh(x * scale / cap) * cap is strictly increasing for scale > 0).
         if (use_bitplane_head && cfg.logit_scale > 0.0f &&
@@ -5642,6 +5745,7 @@ struct GlimmerEngine::Impl {
     bool next_lm_wants_q8_1(const DeviceWorkspace& w, int T, LogitMode logit_mode,
                             bool is_batched_decode) const noexcept {
         if (logit_mode == LogitMode::None) return false;
+        if (use_screened_head) return false;
         const bool all_rows = (logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax);
         if (!all_rows && T > 1) return false;
         const int logit_rows = all_rows ? T : 1;
@@ -6660,7 +6764,7 @@ struct GlimmerEngine::Impl {
             if (use_suffix && max_ctx >= 64) {
                 forward_target(dummy_ids.data(), 8, 0, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
                 forward_target(dummy_ids.data(), 8, 0, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
-                const int max_w = (use_bitplane_head && model.cfg.logit_scale > 0.0f)
+                const int max_w = ((use_bitplane_head && model.cfg.logit_scale > 0.0f) || use_screened_head)
                                       ? kMaxSoloVerify
                                       : std::min(kMaxSoloVerify, max_logit_rows);
                 if (max_w >= 32) {
@@ -6940,7 +7044,8 @@ struct GlimmerEngine::Impl {
             const float* next_nw = last_df ? model.df_output_norm.d_ptr
                                            : model.df_layers[l + 1].attn_norm.d_ptr;
             const int norm_start = last_df ? 1 : 0;
-            const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+            const bool use_sc_draft = use_screened_head && (model.draft_device == (model.num_gpus - 1));
+            const bool lm_q8 = last_df && !use_sc_draft && !is_float_qtype(model.output_weight_draft.qtype) &&
                                !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -6953,11 +7058,17 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
-        // else full LM head projection + fused logit epilogue topk16.
-        const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
+        // Score 15 rows against target LM head: 1-bit screened head, fast 4-bit INT8 TC bit-plane Top-16,
+        // or full LM head projection + fused logit epilogue topk16.
+        const bool use_sc_draft = use_screened_head && (model.draft_device == (model.num_gpus - 1));
+        const bool reuse_lm_q8 = !use_sc_draft && !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
+        if (use_sc_draft) {
+            if (!screened_head.draft_topk16(w.df_norm, 15, dc.logit_scale, dc.logit_softcap,
+                                            w.df_cands, w.df_cand_cnt, w.logits, w.stream)) {
+                throw std::runtime_error("ScreenedHead draft_topk16 failed");
+            }
+        } else if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
               bp_head.draft_topk16_fast(w.df_norm, reuse_lm_q8 ? w.q8_1 : nullptr, 15,
                                         dc.logit_scale, dc.logit_softcap,
                                         w.df_cands, w.df_cand_cnt, w.stream))) {
@@ -8769,7 +8880,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         return true;
     };
 
-    const int max_wide_w = (greedy_fast && impl_->use_bitplane_head && cfg.logit_scale > 0.0f)
+    const int max_wide_w = (greedy_fast && ((impl_->use_bitplane_head && cfg.logit_scale > 0.0f) || impl_->use_screened_head))
                                ? Impl::kMaxSoloVerify
                                : std::min(Impl::kMaxSoloVerify, impl_->max_logit_rows);
 

@@ -206,6 +206,14 @@ if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
 
+if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_executable(ncx_conv_spill_test ncx/ncx_conv_spill_test.cpp)
+  target_include_directories(ncx_conv_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+  target_compile_features(ncx_conv_spill_test PRIVATE cxx_std_20)
+  target_link_libraries(ncx_conv_spill_test PRIVATE Threads::Threads)
+  add_test(NAME ncx_conv_spill_test COMMAND ncx_conv_spill_test)
+endif()
+
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
@@ -216,7 +224,7 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_conv_spill.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>

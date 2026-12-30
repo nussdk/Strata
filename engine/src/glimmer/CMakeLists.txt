@@ -547,4 +547,32 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   enable_testing()
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(glimmer_screened_head_test
+    tests/glimmer_screened_head_test.cu
+    glimmer_cpu_ffn_base.cpp
+    glimmer_cpu_ffn_avx2.cpp
+    glimmer_cpu_ffn_avx512.cpp
+  )
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(glimmer_screened_head_test)
+  endif()
+  if(_glimmer_standalone)
+    set_target_properties(glimmer_screened_head_test PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
+  target_include_directories(glimmer_screened_head_test PRIVATE ${_glimmer_includes})
+  target_compile_options(glimmer_screened_head_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
+  )
+  target_link_libraries(glimmer_screened_head_test PRIVATE CUDA::cudart Threads::Threads)
+  if(MSVC)
+    target_link_options(glimmer_screened_head_test PRIVATE /STACK:33554432)
+    set_target_properties(glimmer_screened_head_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+  set_target_properties(glimmer_screened_head_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME glimmer_screened_head_test COMMAND glimmer_screened_head_test)
+  set_tests_properties(glimmer_screened_head_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

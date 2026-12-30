@@ -149,6 +149,7 @@ struct GlimmerLoadOptions {
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    bool skip_output_weight_gpu = false;
 };
 
 struct CudaError : std::runtime_error {
@@ -220,6 +221,8 @@ public:
         allocs_dev1_.clear();
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
+        for (void* p : host_mapped_allocs_) { cudaFreeHost(p); }
+        host_mapped_allocs_.clear();
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
@@ -308,6 +311,44 @@ public:
         return v;
     }
 
+    GpuMatrix load_mat_host_mapped(const GgufReader& gm, const std::string& name, int dev,
+                                   int expected_in = 0, int expected_out = 0) {
+        std::vector<uint8_t> raw;
+        const GgufTensorInfo* ti = nullptr;
+        read_gguf_tensor_bytes(gm, name, raw, &ti);
+        if (ti->dims.size() < 2 && !(ti->dims.size() == 1 && expected_out == 1)) {
+            throw std::runtime_error("Expected 2D matrix: " + name);
+        }
+        const int n_in = static_cast<int>(ti->dims[0]);
+        const int n_out = (ti->dims.size() >= 2) ? static_cast<int>(ti->dims[1]) : 1;
+        if ((expected_in && n_in != expected_in) || (expected_out && n_out != expected_out)) {
+            throw std::runtime_error("Unexpected shape for " + name);
+        }
+        const int qt = ti->qtype;
+        if (!is_supported_weight_qtype(qt)) {
+            throw std::runtime_error("Unsupported GGUF tensor type " + std::to_string(qt) + " for " + name);
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        void* h_ptr = nullptr;
+        GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_ptr, raw.size(), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memcpy(h_ptr, raw.data(), raw.size());
+        void* d_ptr = nullptr;
+        GLIMMER_CUDA_CHECK(cudaHostGetDevicePointer(&d_ptr, h_ptr, 0));
+        host_mapped_allocs_.push_back(h_ptr);
+        std::fprintf(stderr, "[glimmer] pinned draft tensor %s to host RAM (%.1f MiB)\n",
+                     name.c_str(), static_cast<double>(raw.size()) / (1024.0 * 1024.0));
+        GpuMatrix m;
+        m.d_ptr = d_ptr;
+        m.qtype = qt;
+        m.n_in = n_in;
+        m.n_out = n_out;
+        m.bytes = raw.size();
+        m.device = dev;
+        m.owns_mem = false; // prevents CUDA repack & cudaFree (freed via host_mapped_allocs_)
+        if (qt == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+        return m;
+    }
+
     GpuMatrix load_mat(const GgufReader& gm, const std::string& name, int dev,
                        int expected_in = 0, int expected_out = 0,
                        bool allow_volta_pack = true, size_t max_pack_elems = 0,
@@ -315,9 +356,11 @@ public:
         std::vector<uint8_t> raw;
         const GgufTensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
-        if (ti->dims.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        if (ti->dims.size() < 2 && !(ti->dims.size() == 1 && expected_out == 1)) {
+            throw std::runtime_error("Expected 2D matrix: " + name);
+        }
         const int n_in = static_cast<int>(ti->dims[0]);
-        const int n_out = static_cast<int>(ti->dims[1]);
+        const int n_out = (ti->dims.size() >= 2) ? static_cast<int>(ti->dims[1]) : 1;
         if ((expected_in && n_in != expected_in) || (expected_out && n_out != expected_out)) {
             throw std::runtime_error("Unexpected shape for " + name + ": [" +
                                      std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
@@ -811,8 +854,37 @@ public:
 
         output_norm = load_vec(gm, "output_norm.weight", tail_dev);
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
-        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
-                                 opts.pack_q4k_sm70, opts.tiles70_sm70);
+        if (opts.skip_output_weight_gpu) {
+            const GgufTensorInfo* ti = gm.find_tensor(out_name);
+            if (!ti) {
+                throw std::runtime_error(std::string("Missing GGUF tensor: ") + out_name);
+            }
+            if (ti->dims.size() < 2) {
+                throw std::runtime_error(std::string("Expected 2D matrix: ") + out_name);
+            }
+            const int n_in = static_cast<int>(ti->dims[0]);
+            const int n_out = static_cast<int>(ti->dims[1]);
+            if (n_in != cfg.n_embd || n_out != cfg.vocab_size) {
+                throw std::runtime_error(std::string("Unexpected shape for ") + out_name + ": [" +
+                                         std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+            }
+            if (!is_supported_weight_qtype(ti->qtype)) {
+                throw std::runtime_error("Unsupported GGUF tensor type " + std::to_string(ti->qtype) +
+                                         " for " + out_name);
+            }
+            output_weight = GpuMatrix{};
+            output_weight.d_ptr = nullptr;
+            output_weight.qtype = ti->qtype;
+            output_weight.n_in = cfg.n_embd;
+            output_weight.n_out = cfg.vocab_size;
+            output_weight.bytes = 0;
+            output_weight.device = tail_dev;
+            output_weight.owns_mem = false;
+            output_weight.nvfp4_scale = (ti->qtype == 40) ? probe_nvfp4_scale(gm, out_name) : 1.0f;
+        } else {
+            output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
+                                     opts.pack_q4k_sm70, opts.tiles70_sm70);
+        }
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
@@ -897,9 +969,13 @@ public:
         draft_device = dev;
         selector_on_host = host_selector;
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
+        const char* pin_env = std::getenv("STRATA_GLIMMER_PIN_DRAFT_FC");
+        const bool pin_draft_fc = (pin_env && pin_env[0] == '1' && pin_env[1] == '\0');
         // Exclude df_fc from Volta packing: shape [5*H, H] can exceed scratch and tap paths expect raw layout.
-        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd,
-                                  /*allow_volta_pack=*/false, max_pack_elems, pack_q4k_on, tiles70_on);
+        df_fc          = pin_draft_fc
+                             ? load_mat_host_mapped(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd)
+                             : load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd,
+                                        /*allow_volta_pack=*/false, max_pack_elems, pack_q4k_on, tiles70_on);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank,
@@ -929,12 +1005,19 @@ public:
                                          true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd,
                                          true, max_pack_elems, pack_q4k_on, tiles70_on);
-            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
-                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
-            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
-                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
-            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd,
-                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            const bool pin_l0_mlp = pin_draft_fc && (l == 0);
+            dl.wffn_gate      = pin_l0_mlp
+                                    ? load_mat_host_mapped(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff)
+                                    : load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                               true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_up        = pin_l0_mlp
+                                    ? load_mat_host_mapped(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff)
+                                    : load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                               true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_down      = pin_l0_mlp
+                                    ? load_mat_host_mapped(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd)
+                                    : load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd,
+                                               true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
             dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664,
                                          true, max_pack_elems, pack_q4k_on, tiles70_on);
@@ -963,6 +1046,7 @@ public:
 private:
     std::vector<void*> allocs_dev0_;
     std::vector<void*> allocs_dev1_;
+    std::vector<void*> host_mapped_allocs_;
 };
 
 } // namespace strata::glimmer

@@ -218,6 +218,37 @@ constexpr SpecMode parse_spec_mode(const char* val) noexcept {
                : SpecMode::Default;
 }
 
+inline constexpr int kMinScreenedHeadK = 16;
+inline constexpr int kMaxScreenedHeadK = 1024;
+inline constexpr int kDefaultScreenedHeadK = 256;
+
+// Parse screened LM head shortlist K from env value.
+// nullptr/""/"0"/"false"/"off"/"no" -> 0; "true"/"on"/"yes"/"1" -> 256;
+// strict int v: v <= 0 -> 0, else clamped to [16, 1024]; unrecognized -> 0.
+constexpr int parse_screened_head_k(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return 0;
+    }
+    const std::string_view sv(val);
+    if (sv == "0" || detail::eq_ascii_icase(sv, "false") ||
+        detail::eq_ascii_icase(sv, "off") || detail::eq_ascii_icase(sv, "no")) {
+        return 0;
+    }
+    if (sv == "1" || detail::eq_ascii_icase(sv, "true") ||
+        detail::eq_ascii_icase(sv, "on") || detail::eq_ascii_icase(sv, "yes")) {
+        return kDefaultScreenedHeadK;
+    }
+    int parsed = 0;
+    if (!parse_env_int_strict(val, std::numeric_limits<int>::min(),
+                              std::numeric_limits<int>::max(), parsed)) {
+        return 0;
+    }
+    if (parsed <= 0) {
+        return 0;
+    }
+    return std::max(kMinScreenedHeadK, std::min(kMaxScreenedHeadK, parsed));
+}
+
 constexpr DraftDevicePref parse_draft_device_pref(const char* val) noexcept {
     if (val == nullptr || val[0] == '\0') {
         return DraftDevicePref::Auto;
@@ -292,6 +323,7 @@ struct GlimmerRuntimeFlags {
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
+    int screened_head_k = 0;              // STRATA_GLIMMER_SCREENED_HEAD / GLIMMER_SCREENED_HEAD (0=off, 16..1024)
 
     // ---- Volta sm_70 packing flags ----
     bool pack_q4k = true;                       // GLIMMER_PACK_Q4K
@@ -362,6 +394,13 @@ struct GlimmerRuntimeFlags {
         if (tiles70_warps != 4 && tiles70_warps != 8 && tiles70_warps != 16) {
             tiles70_warps = kDefaultTiles70Warps;
         }
+        if (screened_head_k <= 0) {
+            screened_head_k = 0;
+        } else if (screened_head_k < kMinScreenedHeadK) {
+            screened_head_k = kMinScreenedHeadK;
+        } else if (screened_head_k > kMaxScreenedHeadK) {
+            screened_head_k = kMaxScreenedHeadK;
+        }
     }
 
     template <typename Lookup>
@@ -430,6 +469,11 @@ struct GlimmerRuntimeFlags {
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
+        const char* screened_head_val = lookup("STRATA_GLIMMER_SCREENED_HEAD");
+        if (screened_head_val == nullptr || screened_head_val[0] == '\0') {
+            screened_head_val = lookup("GLIMMER_SCREENED_HEAD");
+        }
+        f.screened_head_k = parse_screened_head_k(screened_head_val);
 
         // Volta sm_70 packing flags
         f.pack_q4k = parse_env_bool(lookup("GLIMMER_PACK_Q4K"), true);

@@ -1530,6 +1530,7 @@ void print_usage() {
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--screened-head K]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -1674,6 +1675,15 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --prefill-fp8 value: " << v << " (expected auto, 0, or 1)\n";
                     return 2;
                 }
+            } else if (a == "--screened-head" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                int k = 0;
+                if (!parse_strict_int(v, k) || (k != 0 && (k < 16 || k > 1024))) {
+                    std::cerr << "Invalid --screened-head value: " << v
+                              << " (expected 0 or 16..1024)\n";
+                    return 2;
+                }
+                opts.screened_head_k = k;
             } else if (a == "--fast-exp2") {
                 opts.fast_exp2 = true;
             } else if (a == "--no-tc16") {

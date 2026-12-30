@@ -75,6 +75,7 @@ struct GlimmerEngineOptions {
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
+    int screened_head_k = 0;                // 0 = off, 16..1024 = 1-bit GPU-screened LM head shortlist K
     bool fast_exp2 = false;
     bool disable_tc16 = false;
     bool profile_ops = false;
@@ -115,6 +116,8 @@ struct EngineRuntimeInfo {
     bool paged_batch_active = false;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
+    int screened_head_k = 0;
+    size_t screened_head_host_bytes = 0;
 };
 
 class GlimmerEngine {

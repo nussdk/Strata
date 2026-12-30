@@ -310,6 +310,7 @@ struct GlimmerPlacementRequest {
     uint64_t selector_bytes = 512ull * kMiB;
     uint64_t vision_gpu_bytes = 1100ull * kMiB;
     int output_weight_qtype = -1;      // -1 = unknown (legacy auto), else GGUF qtype of output.weight
+    bool screened_head_enabled = false;
 
     // User request parameters (NEVER silently shrunk!).
     int requested_ctx = 32768;         // 4K..1M
@@ -576,8 +577,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     const bool is_blackwell = glimmer_arch_is_blackwell(plan.arch);
     // Gate 4-bit bit-plane LM head on native output.weight > 4.5 bpw when qtype is known;
     // keep legacy auto behavior when output_weight_qtype < 0 (unknown).
-    const bool bp_qtype_ok = (req.output_weight_qtype < 0) ||
-                             glimmer_qtype_benefits_from_bitplane_head(req.output_weight_qtype);
+    const bool bp_qtype_ok = !req.screened_head_enabled &&
+                             ((req.output_weight_qtype < 0) ||
+                              glimmer_qtype_benefits_from_bitplane_head(req.output_weight_qtype));
     bool tile_deq_sized_in_batch = false;
 
     const uint64_t host_kv_usable =
