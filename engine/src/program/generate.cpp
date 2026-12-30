@@ -17847,6 +17847,17 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        // #2409 follow-up: allocate this thread's copy stream NOW, while the card still has room. restore_fits refuses a
+        // restore when the sampling thread has no stream for its device and free VRAM is under kRestoreFirstUseMib - which on
+        // a full card (this model leaves 0 MiB once the expert cache is written) makes the FIRST prompt after a start re-read
+        // in full even though every later one restores, because by then some copy has left a stream behind. Doing it here costs
+        // <2 MiB where conversation_copy_streams_test measured a stream+event, and this is the thread the requests run on -
+        // copy_stream_ready looks at its own handles first (conversation_state.cpp), so warming any other thread would not help.
+        if (o.serve) {
+            int rdev = 0;
+            if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
+                std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
+        }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -26188,6 +26199,46 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        // QUIT / EOF: with --conversation-spill-persist, everything parked in RAM and every resident slot's conversation is
+        // written to the stable folder now, so the next engine adopts them (the metal engine's shutdown drain, hy4_metal_serve.h).
+        // Best-effort: a write that fails is a conversation the next run reads from its own prompt, and the exit must not hang.
+        // spill.persistent(), not spill_id: the rule below can fingerprint late (spill_ready) and set spill_id on a folder
+        // that was opened per-process, whose files are deleted with the engine - flushing there writes bytes nothing adopts.
+        if (o.conversation_spill_persist && spill.persistent()) {
+            size_t flushed = 0;
+            // the live conversation first: it is parked only when the NEXT request arrives (#4420's path), so the last one
+            // served is still in the session and would go with the process.  held is the incoming request's bytes, and there
+            // is no incoming request at an exit.  A park that cannot run (no live conversation, a declined capture) is a
+            // no-op, and the drain below writes whatever lands.
+            (void) park_current(0);
+            // then the resident batch slots (their conversations join the cache and are flushed below).  Not on Metal:
+            // a slot's running state and K/V live in the decode window, not in its sessions (#5401), so park_slot declines
+            // every slot there and would only log at exit.  The words are the sibling returns', not "skip parking (" (#6081).
+#if !defined(STRATA_GPU_METAL)
+            for (size_t b = 0; b < bs.size(); ++b) {
+                BSlot& sl = bs[b];
+                if (sl.active || !sl.cached || sl.img || sl.ids.empty()) continue;
+                if (!conversations.wants((int64_t) sl.ids.size())) continue;
+                park_slot((int) b);
+            }
+#endif
+            // let the background writer finish its in-flight write, then reclaim the written images
+            if (spill_writer) {
+                spill_writer->wait_idle();
+                spill_reclaim();
+            }
+            // drain the RAM cache: take() the oldest entry, write it to SSD, repeat
+            while (conversations.size() > 0) {
+                strata::core::SavedConversation img = conversations.take(0);
+                // a layer split's stage images are not written by the tier (spill_ready's own rule)
+                if (!img.stage_images.empty()) continue;
+                if (spill_write(img, "the engine is ending") != 0) ++flushed;
+            }
+            if (flushed > 0)
+                std::fprintf(stderr, "strata serve: conversation cache: flushed %zu conversation%s to SSD (%s)\n",
+                             flushed, flushed == 1 ? "" : "s", spill.dir().string().c_str());
+        }
+
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

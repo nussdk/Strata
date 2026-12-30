@@ -2154,9 +2154,10 @@ class OutputParser:
         return text
 
     def _opener_ok(self) -> bool:
-        """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
+        """The reasoning text so far puts a `<tool_call>` at the start of a line (or right after `:` / `.`), outside a code fence and outside
         inline code (`_in_code`)."""
-        return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
+        return (not self.fence and (not self.line.strip() or self.line.rstrip().endswith((":", ".")))
+                and self.ticks % 2 == 0 and not self._in_indented_block())
 
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
