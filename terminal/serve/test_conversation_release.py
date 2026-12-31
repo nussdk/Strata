@@ -1,7 +1,4 @@
-"""serve/test_conversation_release.py - #7749: the client conversation tag (X-Strata-Conversation-Key /
-"strata_conversation_key") and POST /v1/conversation/release / DELETE /v1/conversation/<key>, over a mock engine
-(no GPU, no process): the tag rides the request's sampling to the engine as `ckey=`, and the release route answers
-the engine's `REL <0|1> <bytes>` - idempotently, an unknown key is 200 {"released": false, "bytes": 0}."""
+"""serve/test_conversation_release.py - client conversation tags and release routes over a mock engine."""
 import json
 import queue
 import sys
@@ -209,6 +206,15 @@ class ChatTag(unittest.TestCase):
         s, b = self.chat()
         self.assertEqual(s, 200, b)
         self.assertNotIn("strata_conversation_key", self.engine.last_sampling or {})
+
+    def test_tagged_then_untagged_requests_do_not_leak_tag(self):
+        s, b = self.chat(headers={"X-Strata-Conversation-Key": "agent"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.last_sampling.get("strata_conversation_key"), "agent")
+        for _ in range(2):
+            s, b = self.chat()
+            self.assertEqual(s, 200, b)
+            self.assertNotIn("strata_conversation_key", self.engine.last_sampling or {})
 
     def test_a_bad_tag_is_a_400(self):
         s, b = self.chat(headers={"X-Strata-Conversation-Key": "has space"})

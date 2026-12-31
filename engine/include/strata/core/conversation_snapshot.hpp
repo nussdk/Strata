@@ -79,10 +79,10 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
 /// (restore, snapshot save / restore, the parked copies, the session file, the serve loop at each request).  No-op
 /// when nothing is in flight.
 /// `only` (non-null): wait only when the copy in flight is into that checkpoint's GDN bytes.
-void conversation_checkpoint_join(const void* only = nullptr);
+bool conversation_checkpoint_join(const void* only = nullptr);
 /// STRATA_PARK_ASYNC: waits until the last parked image's K/V has landed in its host buffers (no-op otherwise); the
 /// readers of a parked image's K/V call it first, and the image itself before it frees them (SavedConversation::pending).
-void conversation_park_join();
+bool conversation_park_join();
 /// STRATA_PARK_ASYNC=1 (CUDA, opt-in): between begin and launch, conversation_kv_save copies the device K/V device to
 /// device into a VRAM stage (only while 1.5 GB of VRAM stays free beside it; else as before) and records where it
 /// goes; launch moves the stage into the host buffers on a background thread (4 MiB pieces through two pinned
@@ -154,12 +154,8 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 /// thread has one for the card or a finished thread left one in the pool. A restore writes into buffers that exist
 /// already; a new stream is the one thing it can allocate (see program/conv_cache.hpp restore_fits).
 bool conversation_copy_stream_ready(int device);
-/// #2409 follow-up: create this thread's copy stream on `device` now instead of at the first restore. A card that is
-/// full by the time a request arrives (this model leaves 0 MiB free with the expert cache written) cannot allocate one
-/// then, so its very first prompt re-reads in full even though every later one restores; doing it here - before the
-/// session and the caches are allocated - costs <2 MiB where conversation_copy_streams_test measured a stream+event,
-/// and leaves the handle for restore_fits to find. False when creation failed (a genuinely full card): nothing is lost,
-/// the first prompt behaves as it did before.
+/// #2409 follow-up: allocate this thread's conversation copy stream now rather than at the first restore.
+/// Returns true when the stream handle is ready on the calling thread for CUDA device `device`.
 bool conversation_copy_stream_prewarm(int device);
 // Prepared only for an exclusive, host-authoritative whole-session take.
 // The incoming image remains untouched until all ranges and allocations pass.
